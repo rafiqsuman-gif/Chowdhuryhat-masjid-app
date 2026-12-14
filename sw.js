@@ -1,4 +1,4 @@
-const CACHE_NAME = 'masjid-hisab-cache-v11';
+const CACHE_NAME = 'masjid-hisab-cache-v12';
 const APP_SHELL_URL = './index.html';
 const APP_SHELL = [
   APP_SHELL_URL,
