@@ -1,4 +1,4 @@
-const CACHE_NAME = 'masjid-hisab-cache-v10';
+const CACHE_NAME = 'masjid-hisab-cache-v11';
 const APP_SHELL_URL = './index.html';
 const APP_SHELL = [
   APP_SHELL_URL,
@@ -36,6 +36,8 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
 
   const url = new URL(event.request.url);
+  // Google Drive / সাইন-ইন অনুরোধ কখনোই ক্যাশ হবে না (সবসময় সরাসরি নেটওয়ার্কে)
+  if(/(^|\.)(googleapis\.com|accounts\.google\.com)$/.test(url.hostname)) return;
   const isAppPage = event.request.mode === 'navigate' || url.pathname.endsWith('index.html') || url.pathname === '/';
 
   if (isAppPage) {

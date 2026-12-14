@@ -1068,6 +1068,35 @@ try{
       <input type="file" id="importFile" accept="application/json" style="display:none;">
     </div>
 
+    <div class="card" id="driveCard">
+      <div class="section-title"><span class="dot"></span> Google Drive ব্যাকআপ</div>
+      <div class="footer-note" style="margin:0 0 6px;padding:0;text-align:left;" id="driveStatus"></div>
+      <div class="footer-note" style="margin:0 0 12px;padding:0;text-align:left;font-weight:700;" id="driveSub"></div>
+      <div class="action-row" style="margin:0 0 10px;">
+        <button class="btn btn-outline small" id="btnDriveConnect">🔗 Google Drive সংযুক্ত করুন</button>
+        <button class="btn btn-outline small" id="btnDriveBackup">☁️ এখনই ব্যাকআপ</button>
+        <button class="btn btn-outline small" id="btnDriveRestore">♻️ ড্রাইভ থেকে পুনরুদ্ধার</button>
+        <button class="btn btn-outline small" id="btnDriveDisconnect">⛔ সংযোগ বিচ্ছিন্ন</button>
+      </div>
+      <label id="driveAutoRow" style="display:flex;align-items:center;gap:8px;font-size:15.5px;margin:6px 0 10px;">
+        <input type="checkbox" id="driveAuto" style="width:20px;height:20px;"> প্রতিটি পরিবর্তনের পর নিজে নিজে ব্যাকআপ হবে (একই ফাইলে আপডেট)
+      </label>
+      <details id="driveSetup">
+        <summary style="font-weight:700;cursor:pointer;margin:4px 0 8px;">⚙️ প্রথমবারের সেটআপ (Client ID)</summary>
+        <div class="footer-note" style="margin:0 0 10px;padding:0;text-align:left;line-height:1.7;">
+          ১. console.cloud.google.com এ গিয়ে একটি প্রজেক্ট খুলুন এবং "Google Drive API" চালু করুন।<br>
+          ২. "OAuth consent screen" তৈরি করুন (External) এবং নিজের জিমেইল "Test users" এ যোগ করুন।<br>
+          ৩. "Credentials → Create credentials → OAuth client ID → Web application" নিন। "Authorized JavaScript origins" এ নিচের ঠিকানাটি দিন:<br>
+          <b id="driveOrigin" style="word-break:break-all;"></b><br>
+          ৪. যে Client ID পাবেন তা নিচের ঘরে বসিয়ে "সংরক্ষণ" চাপুন। ব্যাকআপ ফাইলটি আপনার ড্রাইভে <b>masjid-hisab-backup.json</b> নামে থাকবে।
+        </div>
+        <div class="manage-add-row">
+          <input type="text" id="driveClientId" placeholder="xxxx.apps.googleusercontent.com" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button class="btn btn-outline small" id="btnDriveSaveId">সংরক্ষণ</button>
+        </div>
+      </details>
+    </div>
+
     <div class="footer-note">তথ্য নিরাপদ রাখতে মাঝে মাঝে "ব্যাকআপ ডাউনলোড" করে ফাইলটি Google Drive বা অন্য কোথাও সংরক্ষণ করে রাখার পরামর্শ দেওয়া হচ্ছে।</div>
   </div>
 
@@ -1635,6 +1664,7 @@ try{
     try{
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
       if(showToast) showToastMsg('সংরক্ষণ করা হয়েছে ✓');
+      if(window.__driveScheduleBackup) window.__driveScheduleBackup();
     }catch(e){
       console.error('Storage error', e);
       alert('ডেটা সংরক্ষণে সমস্যা হয়েছে। ফোনের স্টোরেজ পূর্ণ হয়ে থাকতে পারে, অথবা ব্রাউজার প্রাইভেট/ইনকগনিটো মোডে আছে।');
@@ -4331,6 +4361,317 @@ try{
       }));
     updatePinCard();
     if(root.classList.contains('locked')) setMode('unlock','পিন দিয়ে প্রবেশ করুন');
+  })();
+
+  // ---------- Google Drive ব্যাকআপ / পুনরুদ্ধার ----------
+  (function(){
+    const CFG_KEY = 'mosque-hisab-choudhuryhaat-drive';
+    const PRE_RESTORE_KEY = 'mosque-hisab-choudhuryhaat-prerestore';
+    const FILE_NAME = 'masjid-hisab-backup.json';
+    const SCOPE = 'https://www.googleapis.com/auth/drive.file';
+    const DEFAULT_CLIENT_ID = ''; // চাইলে এখানে স্থায়ীভাবে Client ID বসানো যাবে
+    const API = 'https://www.googleapis.com/drive/v3/files';
+    const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
+
+    let cfg = {clientId:'', connected:false, fileId:'', lastBackupAt:0, remoteModified:'', auto:true, dirty:false, note:''};
+    try{ Object.assign(cfg, JSON.parse(localStorage.getItem(CFG_KEY) || '{}')); }catch(e){}
+    if(!cfg.clientId) cfg.clientId = DEFAULT_CLIENT_ID;
+    function saveCfg(){ try{ localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); }catch(e){} }
+
+    const $ = id => document.getElementById(id);
+    let token = null, tokenExp = 0, gisPromise = null, timer = null, busy = false, needGesture = false, lastGestureTry = 0;
+
+    function fmtTime(t){
+      try{ return new Date(t).toLocaleString('bn-BD', {day:'numeric', month:'long', year:'numeric', hour:'numeric', minute:'2-digit'}); }
+      catch(e){ return String(t); }
+    }
+
+    function render(){
+      const has = !!cfg.clientId;
+      let st;
+      if(!has) st = 'Google Drive ব্যাকআপ চালু করতে নিচের "প্রথমবারের সেটআপ" থেকে Client ID দিন।';
+      else if(!cfg.connected) st = 'Google Drive সংযুক্ত নেই। সংযুক্ত করলে তথ্য আপনার ড্রাইভের একটি ফাইলেই বারবার আপডেট হবে, এবং যেকোনো ফোনে সেখান থেকে ফিরিয়ে আনা যাবে।';
+      else st = '✅ Google Drive সংযুক্ত আছে। ' + (cfg.lastBackupAt ? 'সর্বশেষ ব্যাকআপ: ' + fmtTime(cfg.lastBackupAt) + '।' : 'এখনও কোনো ব্যাকআপ হয়নি।');
+      $('driveStatus').textContent = st;
+      let sub = '';
+      if(busy) sub = '⏳ অপেক্ষা করুন…';
+      else if(cfg.note) sub = cfg.note;
+      else if(cfg.connected && cfg.dirty) sub = '🕒 নতুন পরিবর্তন ব্যাকআপের অপেক্ষায় আছে।';
+      $('driveSub').textContent = sub;
+      $('btnDriveConnect').style.display = (has && !cfg.connected) ? '' : 'none';
+      $('btnDriveBackup').style.display = cfg.connected ? '' : 'none';
+      $('btnDriveRestore').style.display = has ? '' : 'none';
+      $('btnDriveDisconnect').style.display = cfg.connected ? '' : 'none';
+      $('driveAutoRow').style.display = cfg.connected ? 'flex' : 'none';
+      $('driveAuto').checked = !!cfg.auto;
+      $('driveOrigin').textContent = location.origin && location.origin !== 'null' ? location.origin : '(অ্যাপটি অনলাইনে https ঠিকানা থেকে খুলুন)';
+      if(document.activeElement !== $('driveClientId')) $('driveClientId').value = cfg.clientId || '';
+      if(!has) $('driveSetup').open = true;
+    }
+    function setNote(msg){ cfg.note = msg || ''; saveCfg(); render(); }
+
+    function loadGis(){
+      if(window.google && google.accounts && google.accounts.oauth2) return Promise.resolve();
+      if(gisPromise) return gisPromise;
+      gisPromise = new Promise((resolve, reject)=>{
+        const s = document.createElement('script');
+        s.src = 'https://accounts.google.com/gsi/client';
+        s.async = true;
+        s.onload = ()=>resolve();
+        s.onerror = ()=>{ gisPromise = null; reject(new Error('gis')); };
+        document.head.appendChild(s);
+      });
+      return gisPromise;
+    }
+
+    // interactive=true হলে প্রয়োজনে লগইন/অনুমতির পপআপ আসবে; false হলে নীরবে চেষ্টা করবে
+    async function getToken(interactive){
+      if(token && Date.now() < tokenExp - 60000) return token;
+      if(!cfg.clientId) throw new Error('noclient');
+      await loadGis();
+      return new Promise((resolve, reject)=>{
+        let done = false;
+        const finish = (fn, v)=>{ if(done) return; done = true; clearTimeout(to); fn(v); };
+        const to = setTimeout(()=>finish(reject, new Error('timeout')), interactive ? 120000 : 15000);
+        try{
+          const tc = google.accounts.oauth2.initTokenClient({
+            client_id: cfg.clientId,
+            scope: SCOPE,
+            callback: (resp)=>{
+              if(resp && resp.access_token){
+                token = resp.access_token;
+                tokenExp = Date.now() + (Number(resp.expires_in)||3600) * 1000;
+                finish(resolve, token);
+              }else{
+                finish(reject, new Error((resp && resp.error) || 'auth'));
+              }
+            },
+            error_callback: (err)=> finish(reject, new Error((err && err.type) || 'auth'))
+          });
+          tc.requestAccessToken({prompt: interactive ? '' : 'none'});
+        }catch(e){ finish(reject, e); }
+      });
+    }
+
+    async function dfetch(url, opts){
+      const t = await getToken(opts && opts.interactive);
+      const o = Object.assign({cache:'no-store'}, opts || {});
+      delete o.interactive;
+      o.headers = Object.assign({Authorization:'Bearer ' + t}, o.headers || {});
+      const r = await fetch(url, o);
+      if(r.status === 401){ token = null; tokenExp = 0; throw new Error('auth'); }
+      return r;
+    }
+
+    async function findRemote(interactive){
+      if(cfg.fileId){
+        const r = await dfetch(API + '/' + cfg.fileId + '?fields=id,modifiedTime,trashed', {interactive});
+        if(r.ok){
+          const j = await r.json();
+          if(!j.trashed) return j;
+        }
+        cfg.fileId = '';
+      }
+      const q = encodeURIComponent("name='" + FILE_NAME + "' and trashed=false");
+      const r = await dfetch(API + '?q=' + q + '&orderBy=modifiedTime%20desc&pageSize=1&fields=files(id,modifiedTime)', {interactive});
+      if(!r.ok) throw new Error('http' + r.status);
+      const j = await r.json();
+      if(j.files && j.files.length){ cfg.fileId = j.files[0].id; saveCfg(); return j.files[0]; }
+      return null;
+    }
+
+    async function uploadNow(interactive){
+      const body = JSON.stringify(data);
+      let r;
+      if(cfg.fileId){
+        r = await dfetch(UPLOAD + '/' + cfg.fileId + '?uploadType=media&fields=id,modifiedTime', {
+          method:'PATCH', interactive, headers:{'Content-Type':'application/json'}, body
+        });
+      }else{
+        const b = 'masjidhisab' + Date.now();
+        const meta = JSON.stringify({name:FILE_NAME, mimeType:'application/json'});
+        const multi = '--' + b + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + meta +
+          '\r\n--' + b + '\r\nContent-Type: application/json\r\n\r\n' + body + '\r\n--' + b + '--';
+        r = await dfetch(UPLOAD + '?uploadType=multipart&fields=id,modifiedTime', {
+          method:'POST', interactive, headers:{'Content-Type':'multipart/related; boundary=' + b}, body: multi
+        });
+      }
+      if(!r.ok) throw new Error('http' + r.status);
+      const j = await r.json();
+      cfg.fileId = j.id; cfg.remoteModified = j.modifiedTime; cfg.lastBackupAt = Date.now();
+      cfg.dirty = false; cfg.note = '';
+      saveCfg();
+    }
+
+    async function downloadRemote(id, interactive){
+      const r = await dfetch(API + '/' + id + '?alt=media', {interactive});
+      if(!r.ok) throw new Error('http' + r.status);
+      return r.text();
+    }
+
+    function localIsEmpty(){
+      return !(data.transactions && data.transactions.length) && !(data.shops && data.shops.length) &&
+             !(data.shopRent && data.shopRent.length) && !(data.bankLedger && data.bankLedger.length);
+    }
+
+    function errText(e){
+      const m = (e && e.message) || '';
+      if(m === 'noclient') return 'প্রথমে Client ID সংরক্ষণ করুন।';
+      if(m === 'gis') return 'Google সেবা লোড করা যায়নি — ইন্টারনেট সংযোগ দেখুন।';
+      if(m === 'popup_closed' || m === 'access_denied') return 'সংযোগ বাতিল করা হয়েছে।';
+      if(m === 'popup_failed_to_open') return 'পপআপ খোলা যায়নি — ব্রাউজারে পপআপ অনুমতি দিন।';
+      if(m === 'timeout' || m === 'auth' || m === 'interaction_required' || m === 'login_required') return 'Google লগইন নবায়ন প্রয়োজন — "এখনই ব্যাকআপ" চাপুন।';
+      if(m === 'invalid_client' || m === 'idpiframe_initialization_failed') return 'Client ID বা অনুমোদিত ঠিকানা (Authorized origin) ঠিক নেই।';
+      if(m === 'http403') return 'Drive অনুমতি পাওয়া যায়নি — Drive API চালু আছে কিনা দেখুন।';
+      return 'ব্যাকআপে সমস্যা হয়েছে (' + (m || 'অজানা') + ')। ইন্টারনেট দেখে আবার চেষ্টা করুন।';
+    }
+
+    async function guard(fn){
+      if(busy) return;
+      busy = true; render();
+      try{ await fn(); }
+      finally{ busy = false; render(); }
+    }
+
+    // ---- ব্যাকআপ ----
+    async function doBackup(manual){
+      try{
+        if(!cfg.clientId) throw new Error('noclient');
+        const remote = await findRemote(manual);
+        if(remote){
+          if(localIsEmpty()){
+            if(!manual){ setNote('⚠️ এই ফোনে কোনো তথ্য নেই, তাই ড্রাইভের ব্যাকআপ বদলানো হয়নি। "ড্রাইভ থেকে পুনরুদ্ধার" চাপুন।'); return; }
+            if(!confirm('এই ফোনে কোনো তথ্য নেই! এখন ব্যাকআপ করলে ড্রাইভের আগের তথ্য ফাঁকা তথ্য দিয়ে বদলে যাবে। তবুও করবেন?')) return;
+          }else if(cfg.remoteModified && remote.modifiedTime !== cfg.remoteModified){
+            if(!manual){ setNote('⚠️ ড্রাইভের ফাইল অন্য জায়গা থেকে আপডেট হয়েছে। নিজে নিজে ব্যাকআপ থামানো হলো — "ড্রাইভ থেকে পুনরুদ্ধার" বা "এখনই ব্যাকআপ" বেছে নিন।'); return; }
+            if(!confirm('ড্রাইভের ব্যাকআপ (' + fmtTime(remote.modifiedTime) + ') অন্য ডিভাইস/সময়ে আপডেট হয়েছে। এই ফোনের তথ্য দিয়ে সেটি প্রতিস্থাপন করবেন?\n\n(Drive এ আগের সংস্করণ কিছুদিন সংরক্ষিত থাকে)')) return;
+          }else if(!cfg.remoteModified){
+            if(!manual){ setNote('⚠️ ড্রাইভে আগের ব্যাকআপ আছে। "এখনই ব্যাকআপ" বা "ড্রাইভ থেকে পুনরুদ্ধার" বেছে নিন।'); return; }
+            if(!confirm('ড্রাইভে আগের ব্যাকআপ (' + fmtTime(remote.modifiedTime) + ') আছে। এই ফোনের তথ্য দিয়ে সেটি প্রতিস্থাপন করবেন?')) return;
+          }
+        }
+        await uploadNow(manual);
+        needGesture = false;
+        if(manual) showToastMsg('Google Drive এ ব্যাকআপ হয়েছে ✓');
+      }catch(e){
+        console.error(e);
+        if(manual) alert(errText(e));
+        else { needGesture = true; cfg.dirty = true; cfg.note = errText(e); saveCfg(); }
+      }
+    }
+
+    // ---- পুনরুদ্ধার ----
+    async function doRestore(){
+      try{
+        const remote = await findRemote(true);
+        if(!remote){ alert('Google Drive এ এখনও কোনো ব্যাকআপ ফাইল পাওয়া যায়নি।'); return; }
+        const text = await downloadRemote(remote.id, true);
+        let parsed;
+        try{ parsed = JSON.parse(text); }catch(e){ parsed = null; }
+        if(!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !(Array.isArray(parsed.transactions) || Array.isArray(parsed.shops) || Array.isArray(parsed.bankLedger))){
+          alert('ড্রাইভের ফাইলটি সঠিক ব্যাকআপ ফাইল নয়।');
+          return;
+        }
+        const nTx = (parsed.transactions||[]).length, nShop = (parsed.shops||[]).length;
+        if(!confirm('ড্রাইভের ব্যাকআপ (' + fmtTime(remote.modifiedTime) + '): ' + nTx + ' টি আয়-ব্যয় এন্ট্রি, ' + nShop + ' টি দোকান।\n\nএই ফোনের বর্তমান সব তথ্য এটি দিয়ে প্রতিস্থাপিত হবে। (বর্তমান তথ্যের একটি নিরাপত্তা কপি ফোনে রাখা হবে।) এগিয়ে যাবেন?')) return;
+        try{ localStorage.setItem(PRE_RESTORE_KEY, JSON.stringify(data)); }catch(e){}
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed));
+        loadData();
+        cfg.remoteModified = remote.modifiedTime; cfg.fileId = remote.id; cfg.lastBackupAt = Date.now();
+        cfg.dirty = false; cfg.note = ''; cfg.connected = true;
+        saveCfg();
+        showToastMsg('ড্রাইভ থেকে পুনরুদ্ধার সম্পন্ন হয়েছে ✓');
+      }catch(e){
+        console.error(e);
+        alert(errText(e));
+      }
+    }
+
+    // ---- সংযোগ ----
+    async function doConnect(){
+      try{
+        await getToken(true);
+        const remote = await findRemote(true);
+        cfg.connected = true; cfg.note = ''; saveCfg();
+        if(!remote){
+          cfg.remoteModified = '';
+          await uploadNow(true);
+          showToastMsg('সংযুক্ত হয়েছে — প্রথম ব্যাকআপ সম্পন্ন ✓');
+          return;
+        }
+        // ড্রাইভে আগে থেকেই ব্যাকআপ আছে
+        if(localIsEmpty()){
+          if(confirm('ড্রাইভে আগের ব্যাকআপ পাওয়া গেছে (' + fmtTime(remote.modifiedTime) + ')। এই ফোনে কোনো তথ্য নেই — ড্রাইভ থেকে পুনরুদ্ধার করবেন?')){
+            await doRestore();
+          }else{
+            setNote('সংযুক্ত হয়েছে, কিন্তু ব্যাকআপ চালু হয়নি। পুনরুদ্ধার করে নিন।');
+          }
+          return;
+        }
+        if(confirm('ড্রাইভে আগের ব্যাকআপ আছে (' + fmtTime(remote.modifiedTime) + ')।\n\nঠিক আছে = ড্রাইভের তথ্য দিয়ে এই ফোনের তথ্য প্রতিস্থাপন (পুনরুদ্ধার)\nবাতিল = অন্য বিকল্প দেখুন')){
+          await doRestore();
+        }else if(confirm('তাহলে এই ফোনের তথ্য দিয়ে ড্রাইভের ব্যাকআপ প্রতিস্থাপন করবেন?\n\nবাতিল করলে এখন কিছুই বদলাবে না।')){
+          cfg.remoteModified = remote.modifiedTime; saveCfg();
+          await uploadNow(true);
+          showToastMsg('Google Drive এ ব্যাকআপ হয়েছে ✓');
+        }else{
+          setNote('সংযুক্ত হয়েছে, কিন্তু ব্যাকআপ চালু হয়নি। "এখনই ব্যাকআপ" বা "ড্রাইভ থেকে পুনরুদ্ধার" চাপুন।');
+        }
+      }catch(e){
+        console.error(e);
+        alert(errText(e));
+      }
+    }
+
+    function disconnect(){
+      if(!confirm('Google Drive সংযোগ বিচ্ছিন্ন করবেন? ড্রাইভের ফাইল মুছবে না, শুধু নিজে নিজে ব্যাকআপ বন্ধ হবে।')) return;
+      try{ if(token && window.google && google.accounts && google.accounts.oauth2) google.accounts.oauth2.revoke(token, ()=>{}); }catch(e){}
+      token = null; tokenExp = 0;
+      cfg.connected = false; cfg.dirty = false; cfg.note = ''; cfg.remoteModified = ''; saveCfg();
+      render();
+    }
+
+    // ---- স্বয়ংক্রিয় ব্যাকআপ (saveData থেকে ডাকা হয়) ----
+    function schedule(){
+      if(!cfg.connected || !cfg.auto) return;
+      cfg.dirty = true; saveCfg();
+      clearTimeout(timer);
+      timer = setTimeout(()=>{ if(!busy) guard(()=>doBackup(false)); }, 15000);
+      if(!busy) render();
+    }
+    window.__driveScheduleBackup = schedule;
+
+    // ---- ইভেন্ট ----
+    $('btnDriveConnect').addEventListener('click', ()=> guard(doConnect));
+    $('btnDriveBackup').addEventListener('click', ()=> guard(()=>doBackup(true)));
+    $('btnDriveRestore').addEventListener('click', ()=> guard(async ()=>{
+      if(!cfg.connected){ try{ await getToken(true); }catch(e){ alert(errText(e)); return; } }
+      await doRestore();
+    }));
+    $('btnDriveDisconnect').addEventListener('click', disconnect);
+    $('driveAuto').addEventListener('change', (e)=>{
+      cfg.auto = !!e.target.checked; saveCfg();
+      if(cfg.auto) schedule();
+    });
+    $('btnDriveSaveId').addEventListener('click', ()=>{
+      const v = $('driveClientId').value.trim();
+      if(v && !/\.apps\.googleusercontent\.com$/.test(v)){ alert('Client ID টি ঠিক মনে হচ্ছে না। এটি ".apps.googleusercontent.com" দিয়ে শেষ হয়।'); return; }
+      if(v !== cfg.clientId){ cfg.connected = false; cfg.fileId = ''; cfg.remoteModified = ''; token = null; tokenExp = 0; }
+      cfg.clientId = v; saveCfg(); render();
+      showToastMsg(v ? 'Client ID সংরক্ষিত হয়েছে ✓' : 'Client ID মুছে ফেলা হয়েছে');
+    });
+
+    // টোকেনের মেয়াদ শেষ হলে অপেক্ষমাণ ব্যাকআপ পরের স্পর্শে সম্পন্ন হবে
+    document.addEventListener('click', ()=>{
+      if(!cfg.connected || !cfg.auto || !cfg.dirty || busy || !needGesture) return;
+      if(Date.now() - lastGestureTry < 60000) return;
+      lastGestureTry = Date.now();
+      guard(()=>doBackup(false));
+    }, true);
+
+    render();
+    // অ্যাপ খোলার পর অপেক্ষমাণ পরিবর্তন থাকলে নীরবে ব্যাকআপের চেষ্টা
+    setTimeout(()=>{ if(cfg.connected && cfg.auto && cfg.dirty && !busy) guard(()=>doBackup(false)); }, 4000);
   })();
 
   loadData();
